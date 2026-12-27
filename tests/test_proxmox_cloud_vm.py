@@ -1,4 +1,6 @@
 """Regression tests for the Proxmox cloud-image VM helper."""
+import os
+import json
 import pathlib
 import subprocess
 import sys
@@ -6,11 +8,12 @@ import unittest
 import importlib.util
 import hashlib
 import io
+import contextlib
 import tempfile
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "proxmox-cloud-vm.py"
+SCRIPT = ROOT / "proxmox" / "cloud-init.py"
 SPEC = importlib.util.spec_from_file_location("proxmox_cloud_vm", SCRIPT)
 vm = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(vm)
@@ -31,6 +34,18 @@ class SafetyTests(unittest.TestCase):
             self.assertTrue(vm.confirm_and_execute({"vmid": 412}, dry_run=False))
             execute.assert_called_once_with({"vmid": 412})
 
+    def test_review_displays_every_material_setting(self):
+        self.assertTrue(hasattr(vm, "format_review"), "readable review is missing")
+        plan = {"node": "pve", "profile": "alpine", "vmid": 412, "name": "demo",
+                "cores": 2, "memory": 2048, "disk_gib": 8, "storage": "vm-disks",
+                "cloudinit_storage": "vm-ci", "bridge": "vmbr0", "vlan": 123,
+                "ipconfig": "ip=dhcp", "username": "alpine", "public_key": "/root/test.pub"}
+        result = vm.format_review(plan)
+        for expected in ("pve", "412", "Alpine", "demo", "2048", "8 GiB", "vm-disks",
+                         "vm-ci", "vmbr0", "123", "ip=dhcp", "/root/test.pub", "stopped", "ciupgrade"):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, result)
+
     def test_changed_storage_or_bridge_stops_before_vm_creation(self):
         self.assertTrue(hasattr(vm, "validate_target"), "target revalidation missing")
         plan = {"node": "pve", "storage": "local-lvm", "bridge": "vmbr0", "disk_gib": 8}
@@ -40,6 +55,25 @@ class SafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "storage"):
             vm.validate_target(plan, {"node": "pve", "bridges": ["vmbr0"],
                                       "storages": [{"storage": "local-lvm", "avail": 2 * 1024 ** 3}]})
+
+    def test_cloudinit_storage_is_revalidated(self):
+        plan = {"node": "pve", "storage": "vm-disks", "cloudinit_storage": "vm-ci",
+                "bridge": "vmbr0", "disk_gib": 8}
+        info = {"node": "pve", "bridges": ["vmbr0"],
+                "storages": [{"storage": "vm-disks", "avail": 20 * 1024 ** 3}]}
+        with self.assertRaisesRegex(ValueError, "Cloud-Init storage"):
+            vm.validate_target(plan, info)
+        info["storages"].append({"storage": "vm-ci", "avail": 2 * 1024 ** 3})
+        vm.validate_target(plan, info)
+
+    def test_api_requests_raw_machine_readable_values(self):
+        result = subprocess.CompletedProcess([], 0, '[{"avail":1073741824}]', '')
+        with mock.patch.object(vm.subprocess, "run", return_value=result) as run:
+            data = vm.api_get("/nodes/pve/storage")
+        args = run.call_args.args[0]
+        self.assertIn("--human-readable", args)
+        self.assertEqual(args[args.index("--human-readable") + 1], "0")
+        self.assertEqual(data[0]["avail"], 1073741824)
 
     def test_existing_vmid_is_rejected(self):
         self.assertTrue(hasattr(vm, "check_vmid_available"), "VMID check missing")
@@ -60,8 +94,10 @@ class SafetyTests(unittest.TestCase):
         info = {"node": "pve", "nextid": 412,
                 "storages": [{"storage": "local-lvm", "avail": 100 * 1024 ** 3}],
                 "bridges": ["vmbr0"]}
-        answers = ["2", "", "test-vm", "", "", "", "", "", "", "", "/root/key.pub", ""]
+        answers = ["2", "", "test-vm", "", "", "", "", "", "", "", "", "/root/key.pub", ""]
+        output = io.StringIO()
         with mock.patch("builtins.input", side_effect=answers), \
+             contextlib.redirect_stdout(output), \
              mock.patch.object(vm, "discover_host", create=True, return_value=info), \
              mock.patch.object(vm, "check_vmid_available"), \
              mock.patch.object(vm, "validate_public_key", return_value="/root/key.pub"), \
@@ -70,7 +106,36 @@ class SafetyTests(unittest.TestCase):
             self.assertEqual(plan["profile"], "alpine")
             self.assertEqual(plan["username"], "alpine")
             self.assertEqual(plan["ipconfig"], "ip=dhcp")
+            for stage in ("1/6", "2/6", "3/6", "4/6", "5/6", "6/6"):
+                self.assertIn(stage, output.getvalue())
             execute.assert_not_called()
+
+    def test_interactive_can_choose_separate_cloudinit_storage(self):
+        info = {"node": "pve", "nextid": 412,
+                "storages": [{"storage": "disk-store", "avail": 100 * 1024 ** 3},
+                             {"storage": "ci-store", "avail": 20 * 1024 ** 3}],
+                "bridges": ["vmbr0"]}
+        answers = ["1", "", "test-vm", "", "", "", "1", "2", "", "", "", "/root/key.pub", ""]
+        with mock.patch("builtins.input", side_effect=answers), \
+             mock.patch.object(vm, "discover_host", return_value=info), \
+             mock.patch.object(vm, "check_vmid_available"), \
+             mock.patch.object(vm, "validate_public_key", return_value="/root/key.pub"), \
+             mock.patch.object(vm, "execute_plan") as execute:
+            plan = vm.interactive(dry_run=True)
+            self.assertEqual(plan["storage"], "disk-store")
+            self.assertIn("cloudinit_storage", plan)
+            self.assertEqual(plan["cloudinit_storage"], "ci-store")
+            execute.assert_not_called()
+
+    def test_insufficient_temporary_space_stops_before_download(self):
+        plan = {"vmid": 412, "profile": "debian13"}
+        with mock.patch.object(vm.shutil, "disk_usage", return_value=mock.Mock(free=5)), \
+             mock.patch.object(vm, "download_image", side_effect=AssertionError("download should not occur")) as download, \
+             mock.patch.object(vm, "run_checked") as run:
+            with self.assertRaisesRegex(ValueError, "temporary"):
+                vm.execute_plan(plan)
+            download.assert_not_called()
+            run.assert_not_called()
 
     def test_bad_image_stops_before_any_qm_command(self):
         self.assertTrue(hasattr(vm, "execute_plan"), "execution step missing")
@@ -99,6 +164,23 @@ class SafetyTests(unittest.TestCase):
             validate.assert_called_once()
             run.assert_not_called()
 
+    def test_interrupt_during_creation_reports_possible_partial_vm(self):
+        plan = {"vmid": 412, "profile": "debian13", "disk_gib": 8,
+                "name": "demo", "memory": 2048, "cores": 2,
+                "storage": "local-lvm", "bridge": "vmbr0", "vlan": None,
+                "username": "debian", "public_key": "/root/a.pub", "ipconfig": "ip=dhcp"}
+        errors = io.StringIO()
+        with mock.patch.object(vm, "download_image"), mock.patch.object(vm, "verify_image"), \
+             mock.patch.object(vm, "check_image_geometry"), mock.patch.object(vm, "discover_host", return_value={}), \
+             mock.patch.object(vm, "validate_target"), mock.patch.object(vm, "check_vmid_available"), \
+             mock.patch.object(vm, "run_checked", side_effect=KeyboardInterrupt), \
+             contextlib.redirect_stderr(errors):
+            with self.assertRaises(KeyboardInterrupt):
+                vm.execute_plan(plan)
+        self.assertIn("412", errors.getvalue())
+        self.assertIn("local-lvm", errors.getvalue())
+        self.assertIn("may remain", errors.getvalue())
+
     def test_vm_failure_does_not_destroy_partial_vm(self):
         self.assertTrue(hasattr(vm, "execute_plan"), "execution step missing")
         plan = {"vmid": 412, "profile": "debian13", "disk_gib": 8,
@@ -113,6 +195,8 @@ class SafetyTests(unittest.TestCase):
         with mock.patch.object(vm, "download_image", create=True), \
              mock.patch.object(vm, "verify_image"), \
              mock.patch.object(vm, "check_image_geometry", create=True), \
+             mock.patch.object(vm, "discover_host", return_value={}), \
+             mock.patch.object(vm, "validate_target"), \
              mock.patch.object(vm, "check_vmid_available"), \
              mock.patch.object(vm, "run_checked", create=True, side_effect=fail_second):
             with self.assertRaises(subprocess.CalledProcessError):
@@ -150,6 +234,17 @@ class ImageTests(unittest.TestCase):
                 '{"format":"qcow2","virtual-size":3221225472,"backing-filename":"other"}',
                 '{"format":"qcow2","virtual-size":10737418240}',
                 '{"format":"raw","virtual-size":100}']:
+            result = subprocess.CompletedProcess([], 0, data, "")
+            with self.subTest(data=data), mock.patch.object(vm.subprocess, "run", return_value=result):
+                with self.assertRaises(ValueError):
+                    vm.check_image_geometry("image", 8)
+
+    def test_rejects_encrypted_and_external_data_file_images(self):
+        images = [
+            '{"format":"qcow2","virtual-size":100,"encrypted":true}',
+            '{"format":"qcow2","virtual-size":100,"format-specific":{"data":{"data-file":"other"}}}',
+        ]
+        for data in images:
             result = subprocess.CompletedProcess([], 0, data, "")
             with self.subTest(data=data), mock.patch.object(vm.subprocess, "run", return_value=result):
                 with self.assertRaises(ValueError):
@@ -206,7 +301,63 @@ class ValidationTests(unittest.TestCase):
                     vm.make_ipconfig(addr, gw)
 
 
+class FakeHostIntegrationTests(unittest.TestCase):
+    def test_confirmed_wizard_runs_only_expected_fake_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            bindir = root / "bin"
+            bindir.mkdir()
+            log = root / "qm.jsonl"
+            scripts = {
+                "pvesh": '''import json, sys
+path = sys.argv[2]
+data = {
+    "/nodes": [{"node": "pve", "status": "online"}],
+    "/nodes/pve/storage": [{"storage": "test-store", "avail": 50000000000, "content": "images", "active": 1}],
+    "/nodes/pve/network": [{"iface": "vmbr0", "type": "bridge", "active": 1}],
+    "/cluster/nextid": 412,
+    "/cluster/resources": [],
+}
+print(json.dumps(data[path]))
+''',
+                "qemu-img": 'print(\'{"format":"qcow2","virtual-size":3221225472}\')\n',
+                "qm": '''import json, os, sys
+with open(os.environ["ANVIL_TEST_LOG"], "a") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + "\\n")
+''',
+            }
+            for name, contents in scripts.items():
+                file = bindir / name
+                file.write_text("#!" + sys.executable + "\n" + contents)
+                file.chmod(0o700)
+            answers = ["1", "", "demo", "", "", "", "", "", "", "", "", "/root/key.pub", "", "CREATE 412"]
+            # Never allow an unavailable fake to fall through to a real host binary.
+            environment = {"PATH": str(bindir), "ANVIL_TEST_LOG": str(log)}
+            with mock.patch.dict(os.environ, environment), \
+                 mock.patch("builtins.input", side_effect=answers), \
+                 mock.patch.object(vm.socket, "gethostname", return_value="pve"), \
+                 mock.patch.object(vm, "validate_public_key", return_value="/root/key.pub"), \
+                 mock.patch.object(vm, "download_image", side_effect=lambda _, path: path.write_bytes(b"fixture")), \
+                 mock.patch.object(vm, "verify_image"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                plan = vm.interactive(dry_run=False)
+            commands = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(plan["vmid"], 412)
+            self.assertEqual([command[0] for command in commands], ["create", "set", "resize"])
+            self.assertIn("test-store:cloudinit", commands[1])
+            self.assertFalse(any("start" in command or "destroy" in command for command in commands))
+
+
 class CommandTests(unittest.TestCase):
+    def test_different_storage_for_cloudinit_is_used(self):
+        plan = {"vmid": 412, "name": "demo", "memory": 2048, "cores": 2,
+                "storage": "vm-disks", "cloudinit_storage": "vm-configs",
+                "bridge": "vmbr0", "vlan": None, "disk_gib": 8,
+                "username": "debian", "public_key": "/root/test.pub", "ipconfig": "ip=dhcp"}
+        commands = vm.build_commands(plan, "/tmp/image.qcow2")
+        self.assertIn("vm-configs:cloudinit", commands[1])
+        self.assertIn("vm-disks:0,import-from=/tmp/image.qcow2", commands[1])
+
     def test_commands_create_but_do_not_start_or_overwrite(self):
         plan = {"vmid": 412, "name": "demo", "memory": 2048,
                 "cores": 2, "storage": "local-lvm", "bridge": "vmbr0",
