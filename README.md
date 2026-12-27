@@ -36,10 +36,12 @@ live Proxmox host.
 The image profiles pin versions and checksums. They will become stale and require
 reviewed updates; they are not a substitute for verifying image provenance.
 
-Known safety work remains before any live test: subsequent `qm` operations do not
-bind to a verified VM identity, the reviewed public-key file can change before
-use, and storage can be reconfigured under an unchanged storage ID. The test suite
-uses fakes and does not establish that these races are handled.
+Known safety work remains before any live test: storage and network definitions
+can change between review and creation, and concurrent actors may affect resource
+ownership or capacity. A single `qm create` replaces separate create, set and
+resize operations, but its behavior and isolation are not yet proven on a real
+Proxmox host. The reviewed SSH public-key bytes are snapshotted and their file
+SHA-256 is shown at review; this is not an OpenSSH key fingerprint.
 
 ## Development tests
 

@@ -43,6 +43,7 @@ vm.discover_host = lambda: {"node": "pve", "nextid": 412,
     "bridges": ["vmbr0"]}
 vm.check_vmid_available = lambda unused: None
 vm.validate_public_key = lambda path: path
+vm.prepare_review_plan = lambda plan: dict(plan, public_key_bytes=b"fixture", public_key_sha256="a" * 64)
 marker = sys.argv[2]
 vm.execute_plan = lambda unused: pathlib.Path(marker).write_text("unexpected")
 sys.argv = ["anvil"] + (["--dry-run"] if os.environ["ANVIL_DRY_RUN"] == "1" else [])

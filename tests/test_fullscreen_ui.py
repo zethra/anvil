@@ -40,6 +40,12 @@ class FakeScreen:
 
 
 class WizardTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(vm, "prepare_review_plan", side_effect=lambda plan: dict(
+            plan, public_key_bytes=b"fixture", public_key_sha256="a" * 64))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @staticmethod
     def info():
         return {"node": "pve", "nextid": 412,
@@ -50,6 +56,21 @@ class WizardTests(unittest.TestCase):
     def to_review():
         return ["\n", "\n", *"demo", "\n", "\n", "\n", "\n",
                 "\n", "\n", "\n", "\n", "\n", *"/root/key.pub", "\n", "\n"]
+
+    def test_review_binds_key_snapshot_and_shows_digest(self):
+        screen = FakeScreen(self.to_review() + [curses.KEY_END, "\n"])
+        digest = "a" * 64
+        def snapshot(plan):
+            return dict(plan, public_key_bytes=b"reviewed-key", public_key_sha256=digest)
+        with mock.patch.object(vm, "check_vmid_available"), \
+             mock.patch.object(vm, "validate_public_key", return_value="/root/key.pub"), \
+             mock.patch.object(vm, "prepare_review_plan", side_effect=snapshot) as prepare, \
+             mock.patch.object(curses, "curs_set"):
+            plan, confirmed = vm.FullScreenWizard(screen, self.info(), dry_run=True).run()
+        prepare.assert_called_once()
+        self.assertFalse(confirmed)
+        self.assertEqual(plan["public_key_bytes"], b"reviewed-key")
+        self.assertIn(digest, "".join(screen.text))
 
     def test_static_network_and_distinct_storages_with_arrows(self):
         info = self.info()

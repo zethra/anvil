@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,11 +34,22 @@ PROFILES = {
 }
 
 
-def validate_public_key(path):
+def read_validated_public_key(path):
     key_path = Path(path).expanduser().resolve(strict=True)
-    if not key_path.is_file() or key_path.stat().st_size > 16384:
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(key_path, flags)
+    with os.fdopen(descriptor, "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 16384:
+            raise ValueError("public key must be a small regular file")
+        content = source.read(16385)
+    if len(content) > 16384:
         raise ValueError("public key must be a small regular file")
-    lines = [line.strip() for line in key_path.read_text(encoding="utf-8").splitlines()
+    if any(byte > 126 or (byte < 32 and byte not in (9, 10, 13)) for byte in content):
+        raise ValueError("public key file must contain ASCII text without control characters")
+    if re.search(rb"\r(?!\n)", content):
+        raise ValueError("public key file contains an invalid line control character")
+    lines = [line.strip() for line in content.decode("ascii").split("\n")
              if line.strip() and not line.lstrip().startswith("#")]
     allowed = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-nistp256 ",
                "ecdsa-sha2-nistp384 ", "ecdsa-sha2-nistp521 ",
@@ -49,7 +61,18 @@ def validate_public_key(path):
                                 text=True, capture_output=True)
         if result.returncode:
             raise ValueError("SSH public key file contains an invalid public key")
-    return str(key_path)
+    return str(key_path), content
+
+
+def validate_public_key(path):
+    return read_validated_public_key(path)[0]
+
+
+def prepare_review_plan(plan):
+    """Bind the reviewed key to immutable bytes, not a mutable pathname."""
+    path, content = read_validated_public_key(plan["public_key"])
+    return dict(plan, public_key=path, public_key_bytes=content,
+                public_key_sha256=hashlib.sha256(content).hexdigest())
 
 
 def verify_image(path, expected):
@@ -88,13 +111,12 @@ def build_commands(plan, image):
     return [
         ["qm", "create", vmid, "--name", plan["name"], "--memory", str(plan["memory"]),
          "--cores", str(plan["cores"]), "--ostype", "l26", "--scsihw", "virtio-scsi-single",
-         "--net0", net, "--onboot", "0", "--agent", "0"],
-        ["qm", "set", vmid, "--scsi0", plan["storage"] + ":0,import-from=" + str(image),
+         "--net0", net, "--onboot", "0", "--agent", "0",
+         "--scsi0", plan["storage"] + ":0,import-from=" + str(image),
          "--ide2", plan.get("cloudinit_storage", plan["storage"]) + ":cloudinit", "--boot", "order=scsi0",
          "--serial0", "socket", "--citype", "nocloud", "--ciupgrade", "0",
          "--ciuser", plan["username"], "--sshkeys", plan["public_key"],
          "--ipconfig0", plan["ipconfig"]],
-        ["qm", "resize", vmid, "scsi0", str(plan["disk_gib"]) + "G"],
     ]
 
 
@@ -126,7 +148,7 @@ def run_checked(command):
     subprocess.run(command, check=True)
 
 
-def check_image_geometry(path, disk_gib):
+def check_image_geometry(path, disk_gib, require_exact=False):
     result = subprocess.run(["qemu-img", "info", "--output=json", str(path)],
                             text=True, capture_output=True, check=True)
     info = json.loads(result.stdout)
@@ -135,25 +157,54 @@ def check_image_geometry(path, disk_gib):
             or info.get("encrypted") or details.get("data-file")):
         raise ValueError("image must be unencrypted standalone qcow2 without external files")
     size = info.get("virtual-size")
-    if not isinstance(size, int) or size <= 0 or size > disk_gib * 1024 ** 3:
+    if type(size) is not int or size <= 0 or size > disk_gib * 1024 ** 3:
         raise ValueError("requested disk size is smaller than the image or image size is invalid")
+    if require_exact and size != disk_gib * 1024 ** 3:
+        raise ValueError("resized image virtual size does not match the requested disk size")
+
+
+def expand_staged_image(path, disk_gib):
+    """Resize only the private image before importing; never resize a VM disk."""
+    subprocess.run(["qemu-img", "resize", "-f", "qcow2", str(path), str(disk_gib) + "G"], check=True)
+
+
+def trusted_staging_parent(path=None):
+    """Reject staging paths replaceable by an untrusted local account."""
+    parent = Path(path or tempfile.gettempdir()).resolve(strict=True)
+    for component in reversed((parent, *parent.parents)):
+        info = component.lstat()
+        writable = info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or (writable and not info.st_mode & stat.S_ISVTX)):
+            raise ValueError("temporary staging path has an untrusted ancestor: {}".format(component))
+    return str(parent)
 
 
 def execute_plan(plan):
     profile = PROFILES[plan["profile"]]
-    with tempfile.TemporaryDirectory(prefix="proxmox-cloud-vm-") as temporary:
+    key_bytes = plan.get("public_key_bytes")
+    if (not isinstance(key_bytes, bytes) or not key_bytes
+            or hashlib.sha256(key_bytes).hexdigest() != plan.get("public_key_sha256")):
+        raise ValueError("reviewed public-key snapshot is missing or inconsistent")
+    with tempfile.TemporaryDirectory(prefix="proxmox-cloud-vm-", dir=trusted_staging_parent()) as temporary:
         if "," in temporary or "\n" in temporary:
             raise ValueError("temporary directory must not contain commas or newlines")
         image = Path(temporary) / "image.qcow2"
+        key_file = Path(temporary) / "reviewed-keys.pub"
+        with open(key_file, "xb") as output:
+            output.write(key_bytes)
         if shutil.disk_usage(temporary).free < profile["download_bytes"] + 256 * 1024 ** 2:
             raise ValueError("insufficient temporary staging space for the image and headroom")
         download_image(profile, image)
         verify_image(image, profile["sha512"])
         check_image_geometry(image, plan["disk_gib"])
+        expand_staged_image(image, plan["disk_gib"])
+        check_image_geometry(image, plan["disk_gib"], require_exact=True)
         validate_target(plan, discover_host())
         check_vmid_available(plan["vmid"])
         try:
-            for command in build_commands(plan, str(image)):
+            execution_plan = dict(plan, public_key=str(key_file))
+            for command in build_commands(execution_plan, str(image)):
                 run_checked(command)
         except (subprocess.CalledProcessError, OSError, KeyboardInterrupt):
             print("A partial VM or disk may remain. Inspect VMID {} and storage {} / {}; "
@@ -161,7 +212,8 @@ def execute_plan(plan):
                       plan["vmid"], plan["storage"], plan.get("cloudinit_storage", plan["storage"])),
                   file=sys.stderr)
             raise
-    print("Created VM {} (stopped). Start it separately after reviewing its configuration.".format(plan["vmid"]))
+    print("qm create returned successfully for VM {}. The resulting configuration and state "
+          "were not verified; inspect them before any further action.".format(plan["vmid"]))
 
 
 def validate_target(plan, info):
@@ -261,7 +313,8 @@ def format_review(plan):
         "Network / VLAN:    {} / {}".format(plan["bridge"], vlan),
         "IPv4:              {}".format(plan["ipconfig"]),
         "User / public key: {} / {}".format(plan["username"], plan["public_key"]),
-        "VM will be created stopped. Guest agent disabled; ciupgrade disabled.",
+        "Key file SHA-256:  {}".format(plan.get("public_key_sha256", "not bound")),
+        "Intended: VM stopped; guest agent disabled; ciupgrade disabled.",
     ])
 
 
@@ -305,6 +358,7 @@ def interactive(dry_run=False):
             "storage": storage["storage"], "cloudinit_storage": ci_storage["storage"], "bridge": bridge,
             "vlan": int(vlan_value) if vlan_value else None, "ipconfig": ipconfig,
             "public_key": key_path, "username": username}
+    plan = prepare_review_plan(plan)
     print("\n[6/6] Review")
     print(format_review(plan))
     confirm_and_execute(plan, dry_run)
@@ -666,6 +720,12 @@ class FullScreenWizard:
                 except ValueError as error:
                     self.message = str(error)
                     position = 6
+                    continue
+                try:
+                    plan = prepare_review_plan(plan)
+                except (ValueError, OSError, subprocess.CalledProcessError) as error:
+                    self.message = str(error)
+                    position = next(i for i, item in enumerate(self.FIELDS) if item[0] == "public_key")
                     continue
                 try:
                     self.review(plan)

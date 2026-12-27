@@ -10,6 +10,7 @@ import hashlib
 import io
 import contextlib
 import tempfile
+import shutil
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -19,7 +20,17 @@ vm = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(vm)
 
 
+def fixture_plan(plan):
+    key = b"ssh-ed25519 fixture test\n"
+    return dict(plan, public_key_bytes=key, public_key_sha256=hashlib.sha256(key).hexdigest())
+
+
 class SafetyTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(vm, "prepare_review_plan", side_effect=fixture_plan)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_cancelled_confirmation_never_executes(self):
         self.assertTrue(hasattr(vm, "confirm_and_execute"), "confirmation step missing")
         with mock.patch("builtins.input", return_value="no"), \
@@ -133,7 +144,7 @@ class SafetyTests(unittest.TestCase):
              mock.patch.object(vm, "download_image", side_effect=AssertionError("download should not occur")) as download, \
              mock.patch.object(vm, "run_checked") as run:
             with self.assertRaisesRegex(ValueError, "temporary"):
-                vm.execute_plan(plan)
+                vm.execute_plan(fixture_plan(plan))
             download.assert_not_called()
             run.assert_not_called()
 
@@ -144,7 +155,7 @@ class SafetyTests(unittest.TestCase):
              mock.patch.object(vm, "verify_image", side_effect=ValueError("checksum")), \
              mock.patch.object(vm, "run_checked", create=True) as run:
             with self.assertRaisesRegex(ValueError, "checksum"):
-                vm.execute_plan(plan)
+                vm.execute_plan(fixture_plan(plan))
             run.assert_not_called()
 
     def test_execute_rechecks_storage_before_create(self):
@@ -154,15 +165,30 @@ class SafetyTests(unittest.TestCase):
                 "name": "demo", "memory": 2048, "cores": 2, "username": "debian",
                 "public_key": "/root/a.pub", "ipconfig": "ip=dhcp"}
         with mock.patch.object(vm, "download_image"), mock.patch.object(vm, "verify_image"), \
-             mock.patch.object(vm, "check_image_geometry"), \
+             mock.patch.object(vm, "check_image_geometry"), mock.patch.object(vm, "expand_staged_image"), \
              mock.patch.object(vm, "check_vmid_available"), \
              mock.patch.object(vm, "discover_host", return_value={}), \
              mock.patch.object(vm, "validate_target", side_effect=ValueError("storage")) as validate, \
              mock.patch.object(vm, "run_checked") as run:
             with self.assertRaisesRegex(ValueError, "storage"):
-                vm.execute_plan(plan)
+                vm.execute_plan(fixture_plan(plan))
             validate.assert_called_once()
             run.assert_not_called()
+
+    def test_success_message_does_not_claim_unverified_vm_state(self):
+        plan = fixture_plan({"vmid": 412, "profile": "debian13", "disk_gib": 8,
+                "name": "demo", "memory": 2048, "cores": 2, "storage": "local-lvm",
+                "bridge": "vmbr0", "vlan": None, "username": "debian", "public_key": "/root/a.pub",
+                "ipconfig": "ip=dhcp"})
+        output = io.StringIO()
+        with mock.patch.object(vm, "download_image"), mock.patch.object(vm, "verify_image"), \
+             mock.patch.object(vm, "check_image_geometry"), mock.patch.object(vm, "expand_staged_image"), \
+             mock.patch.object(vm, "discover_host", return_value={}), mock.patch.object(vm, "validate_target"), \
+             mock.patch.object(vm, "check_vmid_available"), mock.patch.object(vm, "run_checked"), \
+             contextlib.redirect_stdout(output):
+            vm.execute_plan(plan)
+        self.assertIn("not verified", output.getvalue())
+        self.assertNotIn("Created VM 412 (stopped)", output.getvalue())
 
     def test_interrupt_during_creation_reports_possible_partial_vm(self):
         plan = {"vmid": 412, "profile": "debian13", "disk_gib": 8,
@@ -171,12 +197,13 @@ class SafetyTests(unittest.TestCase):
                 "username": "debian", "public_key": "/root/a.pub", "ipconfig": "ip=dhcp"}
         errors = io.StringIO()
         with mock.patch.object(vm, "download_image"), mock.patch.object(vm, "verify_image"), \
-             mock.patch.object(vm, "check_image_geometry"), mock.patch.object(vm, "discover_host", return_value={}), \
+             mock.patch.object(vm, "check_image_geometry"), mock.patch.object(vm, "expand_staged_image"), \
+             mock.patch.object(vm, "discover_host", return_value={}), \
              mock.patch.object(vm, "validate_target"), mock.patch.object(vm, "check_vmid_available"), \
              mock.patch.object(vm, "run_checked", side_effect=KeyboardInterrupt), \
              contextlib.redirect_stderr(errors):
             with self.assertRaises(KeyboardInterrupt):
-                vm.execute_plan(plan)
+                vm.execute_plan(fixture_plan(plan))
         self.assertIn("412", errors.getvalue())
         self.assertIn("local-lvm", errors.getvalue())
         self.assertIn("may remain", errors.getvalue())
@@ -188,20 +215,19 @@ class SafetyTests(unittest.TestCase):
                 "storage": "local-lvm", "bridge": "vmbr0", "vlan": None,
                 "username": "debian", "public_key": "/root/a.pub", "ipconfig": "ip=dhcp"}
         calls = []
-        def fail_second(command):
+        def fail_create(command):
             calls.append(command)
-            if command[1] == "set":
-                raise subprocess.CalledProcessError(1, command)
+            raise subprocess.CalledProcessError(1, command)
         with mock.patch.object(vm, "download_image", create=True), \
              mock.patch.object(vm, "verify_image"), \
-             mock.patch.object(vm, "check_image_geometry", create=True), \
+             mock.patch.object(vm, "check_image_geometry", create=True), mock.patch.object(vm, "expand_staged_image"), \
              mock.patch.object(vm, "discover_host", return_value={}), \
              mock.patch.object(vm, "validate_target"), \
              mock.patch.object(vm, "check_vmid_available"), \
-             mock.patch.object(vm, "run_checked", create=True, side_effect=fail_second):
+             mock.patch.object(vm, "run_checked", create=True, side_effect=fail_create):
             with self.assertRaises(subprocess.CalledProcessError):
-                vm.execute_plan(plan)
-        self.assertEqual([cmd[1] for cmd in calls], ["create", "set"])
+                vm.execute_plan(fixture_plan(plan))
+        self.assertEqual([cmd[1] for cmd in calls], ["create"])
         self.assertFalse(any("destroy" in cmd for cmd in calls))
 
     def test_dry_run_never_executes(self):
@@ -212,6 +238,78 @@ class SafetyTests(unittest.TestCase):
 
 
 class ImageTests(unittest.TestCase):
+    def test_post_resize_geometry_must_equal_requested_size(self):
+        import inspect
+        self.assertIn("require_exact", inspect.signature(vm.check_image_geometry).parameters)
+        result = subprocess.CompletedProcess([], 0, '{"format":"qcow2","virtual-size":3221225472}', '')
+        with mock.patch.object(vm.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(ValueError, "size|geometry"):
+                vm.check_image_geometry("image", 8, require_exact=True)
+
+    def test_staging_validation_checks_ancestors_root_first_without_following_links(self):
+        self.assertTrue(hasattr(vm, "trusted_staging_parent"), "staging parent validation missing")
+        with tempfile.TemporaryDirectory() as directory:
+            parent = pathlib.Path(directory).resolve()
+            original = pathlib.Path.lstat
+            seen = []
+            def observe(path):
+                seen.append(path)
+                return original(path)
+            with mock.patch.object(pathlib.Path, "lstat", autospec=True, side_effect=observe):
+                self.assertEqual(vm.trusted_staging_parent(str(parent)), str(parent))
+            self.assertTrue(seen, "staging validation did not use lstat")
+            self.assertEqual(seen[0], pathlib.Path("/"))
+            self.assertEqual(seen[-1], parent)
+
+    def test_staging_validation_rejects_replaced_symlink_and_untrusted_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = pathlib.Path(directory).resolve()
+            target = parent / "target"
+            target.mkdir()
+            link = parent / "link"
+            link.symlink_to(target)
+            link_info = link.lstat()
+            original = pathlib.Path.lstat
+            actual_info = original(target)
+            for bad_info in (link_info, mock.Mock(st_mode=actual_info.st_mode, st_uid=os.geteuid() + 1)):
+                with self.subTest(mode=bad_info.st_mode, uid=bad_info.st_uid):
+                    def replaced(path):
+                        return bad_info if path == target else original(path)
+                    with mock.patch.object(pathlib.Path, "lstat", autospec=True, side_effect=replaced):
+                        with self.assertRaisesRegex(ValueError, "staging"):
+                            vm.trusted_staging_parent(str(target))
+
+    def test_untrusted_staging_directory_is_rejected(self):
+        self.assertTrue(hasattr(vm, "trusted_staging_parent"), "staging parent validation missing")
+        with tempfile.TemporaryDirectory() as directory:
+            unsafe = pathlib.Path(directory) / "untrusted"
+            unsafe.mkdir()
+            unsafe.chmod(0o777)
+            with self.assertRaisesRegex(ValueError, "staging|temporary"):
+                vm.trusted_staging_parent(str(unsafe))
+
+    def test_failed_resize_or_post_resize_check_prevents_any_vm_creation(self):
+        plan = fixture_plan({"vmid": 412, "profile": "debian13", "disk_gib": 8})
+        for phase in ("resize", "postcheck"):
+            with self.subTest(phase=phase), \
+                 mock.patch.object(vm, "download_image"), mock.patch.object(vm, "verify_image"), \
+                 mock.patch.object(vm, "check_image_geometry", side_effect=[None, ValueError("bad size")]
+                                   if phase == "postcheck" else None) as geometry, \
+                 mock.patch.object(vm, "expand_staged_image", side_effect=ValueError("resize failed")
+                                   if phase == "resize" else None), \
+                 mock.patch.object(vm, "run_checked") as run:
+                with self.assertRaises(ValueError):
+                    vm.execute_plan(plan)
+                run.assert_not_called()
+                if phase == "postcheck":
+                    self.assertEqual(geometry.call_args_list[1].kwargs, {"require_exact": True})
+
+    def test_staged_image_is_expanded_before_create(self):
+        self.assertTrue(hasattr(vm, "expand_staged_image"), "staged image resize missing")
+        with mock.patch.object(vm.subprocess, "run") as run:
+            vm.expand_staged_image("/safe/image.qcow2", 8)
+        run.assert_called_once_with(["qemu-img", "resize", "-f", "qcow2", "/safe/image.qcow2", "8G"], check=True)
+
     def test_download_stops_on_oversize_response(self):
         response = io.BytesIO(b"oversize")
         opener = mock.Mock()
@@ -261,6 +359,117 @@ class ImageTests(unittest.TestCase):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_key_snapshot_rejects_unicode_line_separators_and_controls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "key.pub"
+            for content in ("ssh-ed25519 AAAAfirst comment\u2028ssh-rsa AAAAother\n",
+                            "ssh-ed25519 AAAAfirst comment\x00hidden\n"):
+                with self.subTest(content=repr(content)):
+                    path.write_text(content, encoding="utf-8")
+                    with mock.patch.object(vm.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                        with self.assertRaisesRegex(ValueError, "ASCII|control"):
+                            vm.read_validated_public_key(str(path))
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen is required")
+    def test_fullscreen_review_and_create_use_same_real_public_key(self):
+        import curses
+        from test_fullscreen_ui import FakeScreen
+        with tempfile.TemporaryDirectory() as directory:
+            key = pathlib.Path(directory) / "ephemeral"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                           check=True, capture_output=True)
+            public_key = key.with_suffix(".pub")
+            approved_bytes = public_key.read_bytes()
+            digest = hashlib.sha256(approved_bytes).hexdigest()
+            info = {"node": "pve", "nextid": 412,
+                    "storages": [{"storage": "local-lvm", "avail": 100 * 1024 ** 3}],
+                    "bridges": ["vmbr0"]}
+            keys = (["\n", "\n", *"demo", "\n", "\n", "\n", "\n", "\n", "\n", "\n", "\n", "\n"]
+                    + list(str(public_key)) + ["\n", "\n", curses.KEY_END, "\n"]
+                    + list("CREATE 412") + ["\n"])
+            screen = FakeScreen(keys)
+            with mock.patch.object(vm, "check_vmid_available"), mock.patch.object(curses, "curs_set"):
+                plan, confirmed = vm.FullScreenWizard(screen, info).run()
+            self.assertTrue(confirmed)
+            self.assertIn(digest, "".join(screen.text))
+            self.assertEqual(plan["public_key_sha256"], digest)
+            public_key.write_text("changed after approval\n")
+            imported = []
+            def capture(command):
+                imported.append(pathlib.Path(command[command.index("--sshkeys") + 1]).read_bytes())
+            with mock.patch.object(vm, "download_image"), mock.patch.object(vm, "verify_image"), \
+                 mock.patch.object(vm, "check_image_geometry"), mock.patch.object(vm, "expand_staged_image"), \
+                 mock.patch.object(vm, "discover_host", return_value={}), mock.patch.object(vm, "validate_target"), \
+                 mock.patch.object(vm, "check_vmid_available"), mock.patch.object(vm, "run_checked", side_effect=capture):
+                vm.execute_plan(plan)
+            self.assertEqual(imported, [approved_bytes])
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen is required")
+    def test_generated_real_key_is_validated_and_snapshotted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key = pathlib.Path(directory) / "ephemeral"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                           check=True, capture_output=True)
+            public_key = key.with_suffix(".pub")
+            plan = vm.prepare_review_plan({"public_key": str(public_key)})
+            self.assertEqual(plan["public_key_bytes"], public_key.read_bytes())
+            self.assertEqual(plan["public_key_sha256"], hashlib.sha256(public_key.read_bytes()).hexdigest())
+
+    def test_missing_or_tampered_key_snapshot_never_downloads_or_creates(self):
+        base = {"vmid": 412, "profile": "debian13"}
+        cases = [base, dict(base, public_key_bytes=b"old", public_key_sha256="0" * 64)]
+        for plan in cases:
+            with self.subTest(plan=plan), mock.patch.object(vm, "download_image") as download, \
+                 mock.patch.object(vm, "run_checked") as run:
+                with self.assertRaisesRegex(ValueError, "snapshot"):
+                    vm.execute_plan(plan)
+                download.assert_not_called()
+                run.assert_not_called()
+
+    def test_validated_key_snapshot_is_not_reread_after_path_replacement(self):
+        self.assertTrue(hasattr(vm, "read_validated_public_key"), "key snapshot reader missing")
+        with tempfile.TemporaryDirectory() as directory:
+            key_path = pathlib.Path(directory) / "key.pub"
+            original = b"ssh-ed25519 AAAAfirst example\n"
+            replacement = b"ssh-ed25519 AAAAother example\n"
+            key_path.write_bytes(original)
+            def replace_after_read(*args, **kwargs):
+                key_path.write_bytes(replacement)
+                return subprocess.CompletedProcess(args, 0, "valid", "")
+            with mock.patch.object(vm.subprocess, "run", side_effect=replace_after_read):
+                resolved, snapshot = vm.read_validated_public_key(str(key_path))
+            self.assertEqual(resolved, str(key_path.resolve()))
+            self.assertEqual(snapshot, original)
+            self.assertEqual(key_path.read_bytes(), replacement)
+
+    def test_execute_uses_approved_key_snapshot_even_if_original_changes(self):
+        self.assertTrue(hasattr(vm, "prepare_review_plan"), "review key binding missing")
+        with tempfile.TemporaryDirectory() as directory:
+            key_path = pathlib.Path(directory) / "key.pub"
+            original = b"ssh-ed25519 AAAAfirst example\n"
+            key_path.write_bytes(original)
+            plan = {"vmid": 412, "profile": "debian13", "disk_gib": 8,
+                    "node": "pve", "name": "demo", "memory": 2048, "cores": 2,
+                    "storage": "local-lvm", "bridge": "vmbr0", "vlan": None,
+                    "username": "debian", "public_key": str(key_path), "ipconfig": "ip=dhcp"}
+            with mock.patch.object(vm.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                approved = vm.prepare_review_plan(plan)
+            self.assertEqual(approved["public_key_sha256"], hashlib.sha256(original).hexdigest())
+            captured = []
+            def capture(command):
+                staged = pathlib.Path(command[command.index("--sshkeys") + 1])
+                captured.append(staged.read_bytes())
+                self.assertNotEqual(staged, key_path)
+            def replace_during_download(profile, target):
+                key_path.write_bytes(b"ssh-ed25519 AAAAother example\n")
+            with mock.patch.object(vm, "download_image", side_effect=replace_during_download), \
+                 mock.patch.object(vm, "verify_image"), mock.patch.object(vm, "check_image_geometry"), \
+                 mock.patch.object(vm, "expand_staged_image"), mock.patch.object(vm, "discover_host", return_value={}), \
+                 mock.patch.object(vm, "validate_target"), mock.patch.object(vm, "check_vmid_available"), \
+                 mock.patch.object(vm, "run_checked", side_effect=capture):
+                vm.execute_plan(approved)
+            self.assertEqual(captured, [original])
+
     def test_private_key_is_rejected_before_any_validation_command(self):
         self.assertTrue(hasattr(vm, "validate_public_key"), "public key validation missing")
         with tempfile.TemporaryDirectory() as directory:
@@ -320,7 +529,16 @@ data = {
 }
 print(json.dumps(data[path]))
 ''',
-                "qemu-img": 'print(\'{"format":"qcow2","virtual-size":3221225472}\')\n',
+                "qemu-img": '''import json, os, pathlib, sys
+state = pathlib.Path(os.environ["QEMU_TEST_STATE"])
+if sys.argv[1] == "info":
+    size = int(state.read_text()) if state.exists() else 3221225472
+    print(json.dumps({"format": "qcow2", "virtual-size": size}))
+elif sys.argv[1] == "resize" and sys.argv[-1].endswith("G"):
+    state.write_text(str(int(sys.argv[-1][:-1]) * 1024 ** 3))
+else:
+    sys.exit(2)
+''',
                 "qm": '''import json, os, sys
 with open(os.environ["ANVIL_TEST_LOG"], "a") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\\n")
@@ -332,31 +550,48 @@ with open(os.environ["ANVIL_TEST_LOG"], "a") as handle:
                 file.chmod(0o700)
             answers = ["1", "", "demo", "", "", "", "", "", "", "", "", "/root/key.pub", "", "CREATE 412"]
             # Never allow an unavailable fake to fall through to a real host binary.
-            environment = {"PATH": str(bindir), "ANVIL_TEST_LOG": str(log)}
+            environment = {"PATH": str(bindir), "ANVIL_TEST_LOG": str(log),
+                           "QEMU_TEST_STATE": str(root / "qemu-size")}
             with mock.patch.dict(os.environ, environment), \
                  mock.patch("builtins.input", side_effect=answers), \
                  mock.patch.object(vm.socket, "gethostname", return_value="pve"), \
                  mock.patch.object(vm, "validate_public_key", return_value="/root/key.pub"), \
+                 mock.patch.object(vm, "prepare_review_plan", side_effect=fixture_plan), \
                  mock.patch.object(vm, "download_image", side_effect=lambda _, path: path.write_bytes(b"fixture")), \
                  mock.patch.object(vm, "verify_image"), \
                  contextlib.redirect_stdout(io.StringIO()):
                 plan = vm.interactive(dry_run=False)
             commands = [json.loads(line) for line in log.read_text().splitlines()]
             self.assertEqual(plan["vmid"], 412)
-            self.assertEqual([command[0] for command in commands], ["create", "set", "resize"])
-            self.assertIn("test-store:cloudinit", commands[1])
+            self.assertEqual([command[0] for command in commands], ["create"])
+            self.assertIn("test-store:cloudinit", commands[0])
             self.assertFalse(any("start" in command or "destroy" in command for command in commands))
 
 
 class CommandTests(unittest.TestCase):
+    def test_create_is_one_mutation_with_all_approved_configuration(self):
+        plan = {"vmid": 412, "name": "demo", "memory": 2048, "cores": 2,
+                "storage": "vm-disks", "cloudinit_storage": "vm-configs",
+                "bridge": "vmbr0", "vlan": 100, "disk_gib": 8,
+                "username": "debian", "public_key": "/root/test.pub", "ipconfig": "ip=dhcp"}
+        commands = vm.build_commands(plan, "/tmp/image.qcow2")
+        self.assertEqual(len(commands), 1, "separate VMID mutations permit replacement races")
+        command = commands[0]
+        self.assertEqual(command[:3], ["qm", "create", "412"])
+        self.assertIn("vm-disks:0,import-from=/tmp/image.qcow2", command)
+        self.assertIn("vm-configs:cloudinit", command)
+        self.assertIn("--sshkeys", command)
+        self.assertNotIn("--force", command)
+        self.assertNotIn("--start", command)
+
     def test_different_storage_for_cloudinit_is_used(self):
         plan = {"vmid": 412, "name": "demo", "memory": 2048, "cores": 2,
                 "storage": "vm-disks", "cloudinit_storage": "vm-configs",
                 "bridge": "vmbr0", "vlan": None, "disk_gib": 8,
                 "username": "debian", "public_key": "/root/test.pub", "ipconfig": "ip=dhcp"}
         commands = vm.build_commands(plan, "/tmp/image.qcow2")
-        self.assertIn("vm-configs:cloudinit", commands[1])
-        self.assertIn("vm-disks:0,import-from=/tmp/image.qcow2", commands[1])
+        self.assertIn("vm-configs:cloudinit", commands[0])
+        self.assertIn("vm-disks:0,import-from=/tmp/image.qcow2", commands[0])
 
     def test_commands_create_but_do_not_start_or_overwrite(self):
         plan = {"vmid": 412, "name": "demo", "memory": 2048,
@@ -366,10 +601,9 @@ class CommandTests(unittest.TestCase):
         self.assertTrue(hasattr(vm, "build_commands"), "command builder is missing")
         commands = vm.build_commands(plan, "/tmp/image.qcow2")
         self.assertEqual(commands[0][:3], ["qm", "create", "412"])
-        self.assertIn("--ciupgrade", commands[1])
-        self.assertEqual(commands[1][commands[1].index("--ciupgrade") + 1], "0")
-        self.assertIn("order=scsi0", commands[1])
-        self.assertEqual(commands[-1], ["qm", "resize", "412", "scsi0", "8G"])
+        self.assertIn("--ciupgrade", commands[0])
+        self.assertEqual(commands[0][commands[0].index("--ciupgrade") + 1], "0")
+        self.assertIn("order=scsi0", commands[0])
         self.assertFalse(any("--force" in cmd or "start" in cmd or "destroy" in cmd for cmd in commands))
 
 

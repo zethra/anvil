@@ -9,8 +9,8 @@ verified by booting a VM or testing cloud-init and SSH login.
 > **Do not run this prototype on a production Proxmox host.** It can allocate
 > storage and create VMs. Before any live test, complete the safety review and
 > obtain approval for an isolated disposable-VM test with a recovery plan.
-> Known unresolved risks include VM ID reuse between operations, changes to the
-> reviewed SSH public-key file, and storage reconfiguration under the same ID.
+> Known unresolved risks include changes to storage and network definitions,
+> concurrent resource allocation, and unverified Proxmox create semantics.
 
 ## GitHub availability
 
@@ -34,7 +34,8 @@ signature or independent verification of the script.
   active network bridge.
 - An existing OpenSSH **public-key file** accessible on the Proxmox node. Enter
   its path in the wizard; do not copy your private key to the node or enter it
-  into chat.
+  into chat. The current validator requires ASCII key-file text, including
+  comments; non-ASCII comments must be removed from a separate public-key copy.
 - For creation, internet access to download the selected pinned image, space in
   the temporary directory for the image plus headroom, and sufficient free VM
   and Cloud-Init storage. Images and checksums are pinned and may become stale;
@@ -77,8 +78,10 @@ before Python runs.
   path, and guest username. The default usernames are `debian` and `alpine` for
   their respective profiles.
 - Review the complete configuration, including the node, image, checksum,
-  storage, network and key path. Scroll to the bottom with the arrow keys or
-  **End** before continuing.
+  storage, network, key path and key-file SHA-256. The reviewed key bytes are
+  snapshotted and used for the attempted creation even if the original file
+  changes. This digest covers the complete file, not an OpenSSH fingerprint.
+  Scroll to the bottom with the arrow keys or **End** before continuing.
 
 ## Creation mode — not for production
 
@@ -99,10 +102,10 @@ For reference, after publication this GitHub command enters creation mode:
 safety issues remain unvalidated.** It requires a separate, explicitly approved
 isolated test. After the review screen, it asks for the exact confirmation
 `CREATE <VMID>`; for example, VM ID `412` requires `CREATE 412`. Once confirmed,
-it downloads and verifies the pinned image, checks its geometry, rechecks the
-selected targets and issues Proxmox commands. It creates the VM **stopped**,
-with the guest agent and cloud-init package upgrades disabled; starting it is a
-separate manual action.
+it downloads and verifies the pinned image, checks and expands the private
+staged image, rechecks the selected targets and invokes a single `qm create`.
+The intended result is a **stopped** VM with the guest agent and cloud-init
+package upgrades disabled; this result has not been verified on a real host.
 
 If creation fails or is interrupted, the script reports the VM ID and storage
 that may contain partial resources. It does not automatically destroy them.
